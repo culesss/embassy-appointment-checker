@@ -19,6 +19,13 @@ MAX_RETRY_SECONDS=240   # give up retrying a single request after ~4 minutes
 INITIAL_BACKOFF=5       # seconds
 MAX_BACKOFF=30          # seconds cap per retry
 
+# Polling: new slots reportedly get released within the first few minutes of
+# an hour, so once triggered we keep re-checking every POLL_INTERVAL_SECONDS
+# for POLL_DURATION_SECONDS instead of only checking once.
+POLL_DURATION_SECONDS=600   # 10 minutes
+POLL_INTERVAL_SECONDS=20    # check ~30 times during that window
+SESSION_REFRESH_SECONDS=300 # re-fetch CSRF token/cookie every 5 minutes
+
 cleanup() { rm -f "$COOKIE_JAR" "${HEADERS_FILE:-}" 2>/dev/null || true; }
 trap cleanup EXIT
 
@@ -71,54 +78,90 @@ curl_with_retry() {
   done
 }
 
-# 1. Load the booking page to get a session cookie + CSRF token (same as a browser would).
-PAGE=$(curl_with_retry -c "$COOKIE_JAR" -b "$COOKIE_JAR" "$BASE_URL/") || {
-  echo "Failed to load booking page after retries." >&2
-  exit 1
+# Loads the booking page to get a fresh session cookie + CSRF token (same as a
+# browser would). Sets the global CSRF variable. Returns non-zero on failure.
+refresh_session() {
+  local page
+  page=$(curl_with_retry -c "$COOKIE_JAR" -b "$COOKIE_JAR" "$BASE_URL/") || return 1
+  CSRF=$(echo "$page" | grep -oP '"csrf_token":"\K[a-f0-9]+' | head -1)
+  [[ -n "$CSRF" ]]
 }
-CSRF=$(echo "$PAGE" | grep -oP '"csrf_token":"\K[a-f0-9]+' | head -1)
 
-if [[ -z "$CSRF" ]]; then
-  echo "Could not extract CSRF token - site structure may have changed." >&2
-  exit 1
-fi
+# Checks the next MONTHS_TO_CHECK months. On success, sets FIRST_AVAILABLE_MONTH
+# and returns 0 if any month has open slots, 1 if none do.
+check_for_availability() {
+  local i date response
+  for i in $(seq 0 $((MONTHS_TO_CHECK - 1))); do
+    date=$(date -d "+$i month" +%Y-%m-01)
 
-FOUND_AVAILABLE=false
-FIRST_AVAILABLE_MONTH=""
+    response=$(curl_with_retry -G -b "$COOKIE_JAR" \
+      --data-urlencode "provider_id=$PROVIDER_ID" \
+      --data-urlencode "service_id=$SERVICE_ID" \
+      --data-urlencode "selected_date=$date" \
+      --data-urlencode "csrf_token=$CSRF" \
+      --data-urlencode "manage_mode=0" \
+      "$BASE_URL/index.php/booking/get_unavailable_dates") || {
+      echo "  Failed to check month $date after retries - skipping." >&2
+      continue
+    }
 
-for i in $(seq 0 $((MONTHS_TO_CHECK - 1))); do
-  DATE=$(date -d "+$i month" +%Y-%m-01)
+    echo "  Month $date -> $response"
 
-  RESPONSE=$(curl_with_retry -G -b "$COOKIE_JAR" \
-    --data-urlencode "provider_id=$PROVIDER_ID" \
-    --data-urlencode "service_id=$SERVICE_ID" \
-    --data-urlencode "selected_date=$DATE" \
-    --data-urlencode "csrf_token=$CSRF" \
-    --data-urlencode "manage_mode=0" \
-    "$BASE_URL/index.php/booking/get_unavailable_dates") || {
-    echo "Failed to check month $DATE after retries - skipping this run." >&2
-    continue
-  }
+    if [[ "$response" != *'"is_month_unavailable":true'* ]]; then
+      FIRST_AVAILABLE_MONTH="$date"
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
 
-  echo "Month $DATE -> $RESPONSE"
-
-  if [[ "$RESPONSE" != *'"is_month_unavailable":true'* ]]; then
-    FOUND_AVAILABLE=true
-    FIRST_AVAILABLE_MONTH="$DATE"
-    break
-  fi
-  sleep 1
-done
-
-if [[ "$FOUND_AVAILABLE" == true ]]; then
-  echo "Available slot(s) found in month starting $FIRST_AVAILABLE_MONTH — sending notification."
+send_notification() {
   curl_with_retry \
     -H "Title: 🎉 Botschaftstermin frei!" \
     -H "Priority: urgent" \
     -H "Tags: rotating_light" \
     -H "Click: $BASE_URL/" \
     -d "Ein Passport-Termin ist ab $FIRST_AVAILABLE_MONTH verfügbar. Jetzt sofort buchen: $BASE_URL/" \
-    "https://ntfy.sh/$NTFY_TOPIC" >/dev/null || echo "Warning: failed to send ntfy notification after retries." >&2
-else
-  echo "No available slots found in the next $MONTHS_TO_CHECK month(s)."
-fi
+    "https://ntfy.sh/$NTFY_TOPIC" >/dev/null
+}
+
+# --- Main polling loop -------------------------------------------------------
+# Instead of checking just once, keep polling every POLL_INTERVAL_SECONDS for
+# up to POLL_DURATION_SECONDS (this single job run is triggered once per hour
+# by cron, so this loop is what gives us frequent checks during the first ~10
+# minutes of the hour without violating GitHub's 5-minute minimum schedule
+# interval, which only applies to cron trigger definitions, not in-job code).
+START_TS=$(date +%s)
+LAST_REFRESH_TS=0
+CHECK_COUNT=0
+
+refresh_session || { echo "Initial session setup failed after retries." >&2; exit 1; }
+LAST_REFRESH_TS=$START_TS
+
+while true; do
+  NOW_TS=$(date +%s)
+  ELAPSED=$(( NOW_TS - START_TS ))
+
+  if (( NOW_TS - LAST_REFRESH_TS >= SESSION_REFRESH_SECONDS )); then
+    echo "Refreshing session/CSRF token..."
+    refresh_session && LAST_REFRESH_TS=$NOW_TS
+  fi
+
+  CHECK_COUNT=$((CHECK_COUNT + 1))
+  echo "Check #$CHECK_COUNT (t+${ELAPSED}s):"
+
+  if check_for_availability; then
+    echo "Available slot(s) found in month starting $FIRST_AVAILABLE_MONTH — sending notification."
+    send_notification || echo "Warning: failed to send ntfy notification after retries." >&2
+    exit 0
+  fi
+
+  if (( ELAPSED + POLL_INTERVAL_SECONDS >= POLL_DURATION_SECONDS )); then
+    break
+  fi
+
+  sleep "$POLL_INTERVAL_SECONDS"
+done
+
+echo "No available slots found after polling for ${POLL_DURATION_SECONDS}s ($CHECK_COUNT checks)."
