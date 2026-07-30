@@ -2,9 +2,12 @@ name: Check Embassy Appointment Availability
 
 on:
   schedule:
-    # Runs at minutes 1,2,3,4,5 of every hour (UTC) - 5 attempts clustered near
-    # the top of each hour to increase the chance of catching newly released slots.
-    - cron: "1-5 * * * *"
+    # GitHub Actions enforces a minimum 5-minute interval between scheduled
+    # triggers (anything tighter, e.g. "1-5 * * * *", is silently dropped and
+    # never runs). We run 4x/hour, offset from the top of the hour to avoid
+    # GitHub's own high-load window there. The script's built-in retry/backoff
+    # already handles 429s within a single run for up to a few minutes.
+    - cron: "3,18,33,48 * * * *"
   workflow_dispatch: {} # allows manually triggering a run from the Actions tab
 
 jobs:
