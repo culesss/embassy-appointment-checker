@@ -1,0 +1,22 @@
+name: Check Embassy Appointment Availability
+
+on:
+  schedule:
+    # Runs at minutes 1,2,3,4,5 of every hour (UTC) - 5 attempts clustered near
+    # the top of each hour to increase the chance of catching newly released slots.
+    - cron: "1-5 * * * *"
+  workflow_dispatch: {} # allows manually triggering a run from the Actions tab
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Check for available appointment slots
+        env:
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+        run: |
+          chmod +x ./check-appointment.sh
+          bash check-appointment.sh
